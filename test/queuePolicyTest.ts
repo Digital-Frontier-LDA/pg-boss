@@ -182,6 +182,62 @@ describe('queuePolicy', function () {
       expect(job2Dlq).toBeTruthy()
     })
 
+    it(`stately policy keeps one retry per key when a batch fails using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+      const deadLetter = ctx.schema + '_dlq'
+
+      await ctx.boss.createQueue(deadLetter)
+      await ctx.boss.createQueue(ctx.schema, { policy: 'stately', deadLetter, retryLimit: 3, partition })
+
+      const activeA = await ctx.boss.send(ctx.schema, null, { singletonKey: 'a' })
+      await ctx.boss.fetch(ctx.schema)
+      const waitingA = await ctx.boss.send(ctx.schema, null, { singletonKey: 'a' })
+      const waitingB = await ctx.boss.send(ctx.schema, null, { singletonKey: 'b' })
+      const ids = [activeA, waitingA, waitingB] as string[]
+
+      const { affected } = await ctx.boss.fail(ctx.schema, ids)
+
+      expect(affected).toBe(3)
+      const states = await Promise.all(ids.map(async id => (await ctx.boss!.getJobById(ctx.schema, id))?.state))
+      expect(states).toEqual(['retry', 'failed', 'retry'])
+      expect(await helper.countJobs(ctx.schema, 'job', 'name = $1', [deadLetter])).toBe(1)
+
+      // a job that already waits for a retry keeps its place, also when an older job fails with it
+      const olderC = await ctx.boss.send(ctx.schema, null, { singletonKey: 'c', priority: 1 })
+      await ctx.boss.fetch(ctx.schema)
+      const newerC = await ctx.boss.send(ctx.schema, null, { singletonKey: 'c' })
+      await ctx.boss.fail(ctx.schema, newerC!)
+      await ctx.boss.fail(ctx.schema, [olderC, newerC] as string[])
+
+      expect((await ctx.boss.getJobById(ctx.schema, olderC!))?.state).toBe('failed')
+      expect((await ctx.boss.getJobById(ctx.schema, newerC!))?.state).toBe('retry')
+    })
+
+    it(`stately policy fails an expired job when another one waits for a retry using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, monitorIntervalSeconds: 1 })
+      const deadLetter = ctx.schema + '_dlq'
+
+      await ctx.boss.createQueue(deadLetter)
+      await ctx.boss.createQueue(ctx.schema, { policy: 'stately', deadLetter, retryLimit: 3, partition })
+
+      // 'a' has a waiting retry and an active job that expires, 'b' only an active job that expires
+      const retryA = await ctx.boss.send(ctx.schema, null, { singletonKey: 'a' })
+      await ctx.boss.fetch(ctx.schema)
+      await ctx.boss.fail(ctx.schema, retryA!)
+      const activeA = await ctx.boss.send(ctx.schema, null, { singletonKey: 'a', priority: 1, expireInSeconds: 1 })
+      await ctx.boss.fetch(ctx.schema)
+      const activeB = await ctx.boss.send(ctx.schema, null, { singletonKey: 'b', priority: 1, expireInSeconds: 1 })
+      await ctx.boss.fetch(ctx.schema)
+
+      await delay(1500)
+      await ctx.boss.supervise(ctx.schema)
+
+      expect((await ctx.boss.getJobById(ctx.schema, retryA!))?.state).toBe('retry')
+      expect((await ctx.boss.getJobById(ctx.schema, activeA!))?.state).toBe('failed')
+      expect((await ctx.boss.getJobById(ctx.schema, activeB!))?.state).toBe('retry')
+      expect(await helper.countJobs(ctx.schema, 'job', 'name = $1', [deadLetter])).toBe(1)
+    })
+
     it(`stately policy should be extended with singletonKey using partition=${partition}`, async function () {
       ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 

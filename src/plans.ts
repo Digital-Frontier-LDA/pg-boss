@@ -1037,58 +1037,78 @@ function touchJobs (schema: string, table: string) {
   `
 }
 
+// A job that fails is written back as retry or failed, and a job without retries left is also copied
+// to its dead letter queue. Both writes go to the job table. CockroachDB only accepts one modification
+// of a table per statement by default (sql.multiple_modifications_of_table.enabled = false), so they
+// are combined into a single INSERT: rows that already exist take the DO UPDATE branch, and the dead
+// letter copies, which have a new id, are inserted. A single statement is also atomic without a
+// transaction, whether it runs on the pool or on a connection supplied by the caller.
+// PostgreSQL needs FOR UPDATE here, otherwise two connections could both copy the same job.
+//
+// The stately policy allows one waiting retry per key. This is decided before writing, because a
+// violation of that index would abort the statement and leave every job in it active. A job that
+// can't wait for a retry fails instead.
 function failJobs (schema: string, table: string, where: string, output: string) {
   return `
-    WITH deleted_jobs AS (
-      DELETE FROM ${schema}.${table}
+    WITH failing AS (
+      SELECT *
+      FROM ${schema}.${table}
       WHERE ${where}
-      RETURNING *
+      FOR UPDATE
     ),
-    retried_jobs AS (
-      INSERT INTO ${schema}.${table} (
+    ranked AS (
+      SELECT *,
+        retry_count < retry_limit as has_retries,
+        row_number() OVER (
+          PARTITION BY name, policy, COALESCE(singleton_key, ''), retry_count < retry_limit
+          ORDER BY CASE WHEN state = '${JOB_STATES.retry}' THEN 0 ELSE 1 END, created_on, id
+        ) as key_rank
+      FROM failing
+    ),
+    decided AS (
+      SELECT *,
+        has_retries AND (
+          policy IS DISTINCT FROM '${QUEUE_POLICIES.stately}'
+          OR (
+            key_rank = 1
+            AND NOT EXISTS (
+              SELECT 1
+              FROM ${schema}.${table} w
+              WHERE w.name = ranked.name
+                AND w.state = '${JOB_STATES.retry}'
+                AND w.policy = '${QUEUE_POLICIES.stately}'
+                AND COALESCE(w.singleton_key, '') = COALESCE(ranked.singleton_key, '')
+                AND w.id <> ranked.id
+            )
+          )
+        ) as will_retry
+      FROM ranked
+    ),
+    results AS (
+      INSERT INTO ${schema}.${COMMON_JOB_TABLE} (
         id,
         name,
-        priority,
         data,
         state,
-        retry_limit,
-        retry_count,
-        retry_delay,
-        retry_backoff,
-        retry_delay_max,
         start_after,
-        started_on,
-        singleton_key,
-        singleton_on,
-        group_id,
-        group_tier,
-        expire_seconds,
-        deletion_seconds,
-        created_on,
         completed_on,
-        keep_until,
-        policy,
         output,
-        dead_letter,
-        heartbeat_on,
-        heartbeat_seconds
+        retry_limit,
+        retry_backoff,
+        retry_delay,
+        keep_until,
+        deletion_seconds
       )
       SELECT
         id,
         name,
-        priority,
         data,
         CASE
-          WHEN retry_count < retry_limit THEN '${JOB_STATES.retry}'::${schema}.job_state
+          WHEN will_retry THEN '${JOB_STATES.retry}'::${schema}.job_state
           ELSE '${JOB_STATES.failed}'::${schema}.job_state
           END as state,
-        retry_limit,
-        retry_count,
-        retry_delay,
-        retry_backoff,
-        retry_delay_max,
-        CASE WHEN retry_count = retry_limit THEN start_after
-             WHEN NOT retry_backoff THEN now() + retry_delay * interval '1'
+        CASE WHEN NOT will_retry THEN start_after
+             WHEN NOT retry_backoff THEN now() + retry_delay * interval '1s'
              ELSE now() + LEAST(
                retry_delay_max::float8,
                retry_delay::float8 * (
@@ -1097,107 +1117,40 @@ function failJobs (schema: string, table: string, where: string, output: string)
                )
              ) * interval '1s'
         END as start_after,
-        started_on,
-        singleton_key,
-        singleton_on,
-        group_id,
-        group_tier,
-        expire_seconds,
-        deletion_seconds,
-        created_on,
-        CASE WHEN retry_count < retry_limit THEN NULL ELSE now() END as completed_on,
-        keep_until,
-        policy,
-        ${output},
-        dead_letter,
-        NULL as heartbeat_on,
-        heartbeat_seconds
-      FROM deleted_jobs
-      ON CONFLICT DO NOTHING
-      RETURNING *
-    ),
-    failed_jobs as (
-      INSERT INTO ${schema}.${table} (
-        id,
-        name,
-        priority,
-        data,
-        state,
+        CASE WHEN will_retry THEN NULL ELSE now() END as completed_on,
+        ${output} as output,
         retry_limit,
-        retry_count,
-        retry_delay,
         retry_backoff,
-        retry_delay_max,
-        start_after,
-        started_on,
-        singleton_key,
-        singleton_on,
-        group_id,
-        group_tier,
-        expire_seconds,
-        deletion_seconds,
-        created_on,
-        completed_on,
-        keep_until,
-        policy,
-        output,
-        dead_letter,
-        heartbeat_on,
-        heartbeat_seconds
-      )
-      SELECT
-        id,
-        name,
-        priority,
-        data,
-        '${JOB_STATES.failed}'::${schema}.job_state as state,
-        retry_limit,
-        retry_count,
         retry_delay,
-        retry_backoff,
-        retry_delay_max,
-        start_after,
-        started_on,
-        singleton_key,
-        singleton_on,
-        group_id,
-        group_tier,
-        expire_seconds,
-        deletion_seconds,
-        created_on,
-        now() as completed_on,
         keep_until,
-        policy,
-        ${output},
-        dead_letter,
-        NULL as heartbeat_on,
-        heartbeat_seconds
-      FROM deleted_jobs
-      WHERE id NOT IN (SELECT id from retried_jobs)
-      RETURNING *
-    ),
-    results as (
-      SELECT * FROM retried_jobs
+        deletion_seconds
+      FROM decided
       UNION ALL
-      SELECT * FROM failed_jobs
-    ),
-    dlq_jobs as (
-      INSERT INTO ${schema}.job (name, data, output, retry_limit, retry_backoff, retry_delay, keep_until, deletion_seconds)
       SELECT
-        r.dead_letter,
-        data,
-        output,
+        gen_random_uuid(),
+        q.name,
+        d.data,
+        '${JOB_STATES.created}'::${schema}.job_state,
+        now(),
+        NULL::timestamptz,
+        ${output},
         q.retry_limit,
         q.retry_backoff,
         q.retry_delay,
         now() + q.retention_seconds * interval '1s',
         q.deletion_seconds
-      FROM results r
-        JOIN ${schema}.queue q ON q.name = r.dead_letter
-      WHERE state = '${JOB_STATES.failed}'
-      RETURNING id
+      FROM decided d
+        JOIN ${schema}.queue q ON q.name = d.dead_letter
+      WHERE NOT d.will_retry
+      ON CONFLICT (name, id) DO UPDATE SET
+        state = excluded.state,
+        start_after = excluded.start_after,
+        completed_on = excluded.completed_on,
+        output = excluded.output,
+        heartbeat_on = NULL
+      RETURNING state
     )
-    SELECT COUNT(*) FROM results
+    SELECT COUNT(*) FROM results WHERE state <> '${JOB_STATES.created}'
   `
 }
 
